@@ -1,0 +1,56 @@
+Leela Chess Zero UCI worker
+===========================
+
+A Leela Chess Zero network, converted for use in a web browser, and a worker
+that runs it.
+
+Leela Chess Zero (Lc0) is by the Leela Chess Zero authors and contributors.
+https://lczero.org   https://github.com/LeelaChessZero/lc0
+The engine is licensed under the GNU General Public License version 3 or later
+(the file LICENSE). The network was trained by volunteers on games they played.
+This project is not affiliated with or endorsed by the Leela Chess Zero project.
+
+The network
+-----------
+
+  leela-t1-256x10-w16.onnx
+      The network t1-256x10-distilled-swa-2432500.pb.gz, published at
+      https://storage.lczero.org/files/networks-contrib/
+      (37,118,673 bytes, SHA-256
+      bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406),
+      a transformer of 10 encoder layers, 8 heads and an embedding of 256,
+      with an attention policy and a win/draw/loss head.
+
+      Converted in two steps, 2026-12-20:
+        1. lc0 v0.32.1 (https://github.com/LeelaChessZero/lc0/releases/tag/v0.32.1,
+           source at https://github.com/LeelaChessZero/lc0/tree/v0.32.1),
+           `lc0 leela2onnx`, to an ONNX file of full precision
+           (80,896,290 bytes, SHA-256
+           0e2699c19b617781d4fbe3d00286756b125836a30c0658afc620e197bec35d04).
+        2. tools/to_half_weights.py: each large weight is stored in half
+           precision and widened again before use; the arithmetic is full
+           precision. The result is 40,573,009 bytes, SHA-256
+           35b3127bd931cb9d9c8f230d456013db9cf200008190245054b224cea86be130.
+
+      No licence statement for the network file was found with it, and the
+      network format has no field for one. It is used here as published, with
+      its source and hashes recorded above.
+
+The worker
+----------
+
+  leela-worker.js
+      Original code. It builds the network's input (112 planes of the last
+      eight positions) and reads its output (1858 moves, win/draw/loss) from
+      the network's documented shape, with a UCI-style text interface. It
+      contains no code of lc0. The input layout and the move numbering were
+      checked against the output of lc0 v0.32.1 on 300 positions
+      (tools/parity_with_lc0.py): the same first move in every one, and
+      probabilities within 0.004 of lc0's.
+
+Complete source: https://github.com/Lorenchess/leela-uci
+
+The worker loads ONNX Runtime Web 1.31.1 (MIT license, Microsoft Corporation),
+unmodified from its published npm package onnxruntime-web.
+
+This program comes with no warranty.

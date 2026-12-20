@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Leela worker check (private trial)</title>
+<pre id="out">running…</pre>
+<script>
+(async () => {
+  const refs = await (await fetch('refs.json')).json();
+  const w = new Worker(location.search.includes('wasm') ? 'wasm-only.js' : 'leela-worker.js');
+  const lines = [];
+  let waiter = null;
+  w.onmessage = (e) => { lines.push(String(e.data)); if (waiter && waiter.test(String(e.data))) { const r = waiter.resolve; waiter = null; r(); } };
+  w.onerror = (e) => { lines.push('worker error ' + e.message); };
+  const until = (re) => new Promise((resolve) => { waiter = { test: (s) => re.test(s), resolve }; });
+  const send = (s) => w.postMessage(s);
+  const report = { positions: refs.length };
+  let p = until(/^uciok/); send('uci'); await p;
+  let t0 = performance.now();
+  p = until(/^(readyok|info string error)/); send('isready'); await p;
+  report.ready_ms = Math.round(performance.now() - t0);
+  report.ready_line = lines.filter((l) => /error|readyok/.test(l)).join(' | ');
+  let same = 0, worstShare = 0, worstWdl = 0, failures = [];
+  const times = [];
+  for (const [n, r] of refs.entries()) {
+    lines.length = 0;
+    send('position ' + r.position);
+    p = until(/^(bestmove|info string error)/);
+    const s = performance.now();
+    send('go searchmoves ' + r.moves.join(' '));
+    await p;
+    times.push(performance.now() - s);
+    const pol = lines.find((l) => l.startsWith('info string policy '));
+    const wdl = lines.find((l) => l.startsWith('info string wdl '));
+    const best = lines.find((l) => l.startsWith('bestmove '));
+    if (!pol || !wdl || !best) { failures.push([n, r.position.slice(0, 50), lines.join(' | ').slice(0, 120)]); continue; }
+    const got = Object.fromEntries(pol.slice(19).split(' ').map((x) => x.split(':')).map(([m, v]) => [m, Number(v)]));
+    let d = 0, top = 0;
+    r.moves.forEach((m, i) => { d = Math.max(d, Math.abs((got[m] ?? -1) - r.shares[i])); if (r.shares[i] > r.shares[top]) top = i; });
+    worstShare = Math.max(worstShare, d);
+    if (best.slice(9) === r.moves[top]) same += 1; else if (d > 0.01) failures.push([n, r.position.slice(0, 60), 'top differs', d]);
+    const g = wdl.slice(16).split(' ').map(Number);
+    r.wdl.forEach((v, i) => { worstWdl = Math.max(worstWdl, Math.abs(g[i] - v)); });
+    if (d > 0.01) failures.push([n, r.position.slice(0, 60), 'share diff', d]);
+  }
+  times.sort((a, b) => a - b);
+  Object.assign(report, { same_top_move: `${same}/${refs.length}`, largest_share_difference: +worstShare.toFixed(5), largest_wdl_difference: +worstWdl.toFixed(5),
+    ms_median: +times[Math.floor(times.length / 2)].toFixed(1), failures: failures.slice(0, 8), failure_count: failures.length });
+  send('quit');
+  window.__report = report;
+  document.getElementById('out').textContent = JSON.stringify(report, null, 2);
+})().catch((e) => { window.__report = { error: String(e && e.stack || e).replace(/https?:\/\/\S+/g, 'URL') }; document.getElementById('out').textContent = JSON.stringify(window.__report); });
+</script>
