@@ -8,9 +8,9 @@
 // shares no code with lc0; the input layout and the move numbering were
 // checked against lc0's own output (tools/parity.py). See NOTICE.txt, LICENSE.
 //
-// It judges no move. The caller sends the moves it may choose from
-// (`go searchmoves …`) and gets back how likely the network finds each, and
-// how it sees the position:
+// It judges no move on the caller's behalf. The caller sends the moves the
+// side to move may choose from (`go searchmoves …`) and gets back how likely
+// the network finds each, and how it sees the position:
 //
 //   uci                                   -> id …, uciok
 //   isready                               -> info string load <got> <of>, readyok
@@ -20,7 +20,20 @@
 //                                            bestmove g1f3
 //
 // The three numbers are win, draw and loss for the side to move. One pass of
-// the network; there is no search.
+// the network; no search.
+//
+// With a node count the worker also searches (leela-search.js): the first look
+// as above, then after every batch of positions
+//
+//   go nodes 200 movetime 6000 searchmoves …
+//                                         -> info string policy …, info string wdl …
+//                                            info string search <nodes> <win> <draw> <loss> <move>:<visits>:<score> …
+//                                            …
+//                                            bestmove g1f3
+//   stop                                  ends a search early, at the next batch
+//
+// <win> <draw> <loss> are the root's, for the side to move; <score> is the
+// expected score (win plus half the draws) for the side to move after that move.
 'use strict';
 
 const NET = {
@@ -47,12 +60,12 @@ if (gpu) {
   ort.env.wasm.wasmPaths = here('./');
 }
 ort.env.wasm.numThreads = 1;
+importScripts('leela-chess.js', 'leela-search.js');
+const chess = self.LeelaChess;
 
 const HISTORY = 8;
 const KINDS = 'pnbrqk';
-const START_FIELDS = [
-  'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR', 'w', 'KQkq', '-', '0', '1',
-];
+const START_FIELDS = self.LeelaChess.START_FIELDS;
 
 const say = (line) => postMessage(line);
 
@@ -127,79 +140,10 @@ function moveIndex(uci, board) {
 
 // ------------------------------------------------------------------ the board
 
-/** A position: the squares, whose turn, castling rights, the 50-move count. */
-function fromFen(fields) {
-  const squares = new Array(64).fill(null);
-  let rank = 7;
-  let file = 0;
-  for (const c of fields[0]) {
-    if (c === '/') {
-      rank -= 1;
-      file = 0;
-    } else if (c >= '1' && c <= '8') {
-      file += Number(c);
-    } else {
-      squares[rank * 8 + file] = c;
-      file += 1;
-    }
-  }
-  const castling = fields[2] && fields[2] !== '-' ? fields[2] : '';
-  return {
-    squares,
-    white: fields[1] !== 'b',
-    castling,
-    halfmove: Number(fields[4]) || 0,
-  };
-}
-
-/** Which castling right a square carries, when a rook leaves or is taken. */
-const CORNERS = { 0: 'Q', 7: 'K', 56: 'q', 63: 'k' };
-
-/** The board after a move already known to be legal. */
-function after(board, uci) {
-  const from = square(uci.slice(0, 2));
-  const to = square(uci.slice(2, 4));
-  const squares = board.squares.slice();
-  let piece = squares[from];
-  if (!piece) throw new Error(`no piece to move for ${uci}`);
-  const kind = piece.toLowerCase();
-  let takes = squares[to] !== null;
-  let castling = board.castling;
-  // En passant: a pawn takes onto an empty square.
-  if (kind === 'p' && from % 8 !== to % 8 && !squares[to]) {
-    squares[from - (from % 8) + (to % 8)] = null;
-    takes = true;
-  }
-  // Castling: the king steps two files and the rook comes over.
-  if (kind === 'k' && Math.abs((to % 8) - (from % 8)) === 2) {
-    const row = from - (from % 8);
-    const short = to % 8 === 6;
-    squares[row + (short ? 5 : 3)] = squares[row + (short ? 7 : 0)];
-    squares[row + (short ? 7 : 0)] = null;
-  }
-  if (kind === 'k') {
-    castling = castling.replace(board.white ? /[KQ]/g : /[kq]/g, '');
-  }
-  for (const corner of [from, to]) {
-    if (CORNERS[corner]) castling = castling.replace(CORNERS[corner], '');
-  }
-  if (uci.length === 5) {
-    piece = board.white ? uci[4].toUpperCase() : uci[4];
-  }
-  squares[to] = piece;
-  squares[from] = null;
-  return {
-    squares,
-    white: !board.white,
-    castling,
-    halfmove: kind === 'p' || takes ? 0 : board.halfmove + 1,
-  };
-}
-
 /** Two positions are the same for repetition when these match. */
 const keyOf = (board) =>
-  board.squares.map((p) => p || '.').join('') +
-  (board.white ? 'w' : 'b') + [...board.castling].sort().join('');
+  board.rep || (board.rep = board.squares.map((p) => p || '.').join('') +
+    (board.white ? 'w' : 'b') + [...board.castling].sort().join(''));
 
 // ---------------------------------------------------------------- the network
 
@@ -316,7 +260,7 @@ async function netBytes() {
 }
 
 let session = null;
-let history = [fromFen(START_FIELDS)];
+let history = [chess.fromFen(START_FIELDS)];
 let standardStart = true;
 
 async function load() {
@@ -330,37 +274,141 @@ function position(words) {
   const custom = words[1] === 'fen';
   const fields = custom ? words.slice(2, 8) : START_FIELDS;
   standardStart = !custom || fields.join(' ') === START_FIELDS.join(' ');
-  const line = [fromFen(fields)];
+  const line = [chess.fromFen(fields)];
   for (const uci of moves < 0 ? [] : words.slice(moves + 1)) {
-    line.push(after(line[line.length - 1], uci));
+    line.push(chess.after(line[line.length - 1], uci));
   }
   history = line;
+}
+
+let stopRequested = false;
+let searching = false;
+
+/** How many positions one call of the network is given, at most. */
+const BATCH = 4;
+
+/** The moves as the network is asked about them. */
+const parseMove = (m) => [chess.square(m.slice(0, 2)), chess.square(m.slice(2, 4)), m[4] || ''];
+
+/**
+ * Scores [requests], each { history, moves }, in one call of the network. A
+ * result is { logits, wdl }: the network's score for each move, and the chances
+ * of a win, a draw and a loss for the side to move.
+ */
+const spent = { calls: 0, positions: 0, encode: 0, network: 0 };
+
+async function evaluate(requests) {
+  const size = requests.length;
+  const began = performance.now();
+  const data = new Float32Array(size * 112 * 64);
+  for (let i = 0; i < size; i += 1) {
+    data.set(encode(requests[i].history, standardStart), i * 112 * 64);
+  }
+  const encoded = performance.now();
+  const out = await session.run({
+    '/input/planes': new ort.Tensor('float32', data, [size, 112, 8, 8]),
+  });
+  const policy = out['/output/policy'].data;
+  const wdl = out['/output/wdl'].data;
+  spent.calls += 1;
+  spent.positions += size;
+  spent.encode += encoded - began;
+  spent.network += performance.now() - encoded;
+  return requests.map((r, i) => {
+    const board = r.history[r.history.length - 1];
+    const logits = r.moves.map((m) => {
+      const uci = chess.uciOf(m[0], m[1], m[2]);
+      const index = moveIndex(uci, board);
+      if (index === undefined) throw new Error(`no place for ${uci}`);
+      return policy[i * 1858 + index];
+    });
+    return { logits, wdl: [wdl[i * 3], wdl[i * 3 + 1], wdl[i * 3 + 2]] };
+  });
+}
+
+/** The first look: each move's share of the network's liking, and the chances. */
+function sayFirstLook(moves, logits, wdl) {
+  const top = Math.max(...logits);
+  const weights = logits.map((s) => Math.exp(s - top));
+  const sum = weights.reduce((a, b) => a + b, 0);
+  say('info string policy ' +
+    moves.map((m, i) => `${m}:${(weights[i] / sum).toFixed(6)}`).join(' '));
+  say(`info string wdl ${wdl[0].toFixed(4)} ${wdl[1].toFixed(4)} ${wdl[2].toFixed(4)}`);
+}
+
+function saySearch(snap) {
+  const [w, d, l] = snap.wdl || [0, 0, 0];
+  say(`info string search ${snap.nodes} ${w.toFixed(4)} ${d.toFixed(4)} ${l.toFixed(4)} ` +
+    snap.moves.map((m) =>
+      `${m.uci}:${m.n}:${m.score === null ? '-' : m.score.toFixed(4)}`).join(' '));
 }
 
 async function go(words) {
   const at = words.indexOf('searchmoves');
   const moves = at < 0 ? [] : words.slice(at + 1);
   if (moves.length === 0) throw new Error('go needs searchmoves');
+  const number = (name) => {
+    const i = words.indexOf(name);
+    return i < 0 ? 0 : Number(words[i + 1]) || 0;
+  };
+  const nodes = number('nodes');
+  stopRequested = false;
+  Object.assign(spent, { calls: 0, positions: 0, encode: 0, network: 0 });
   await load();
-  const board = history[history.length - 1];
-  const out = await session.run({
-    '/input/planes': new ort.Tensor(
-      'float32', encode(history, standardStart), [1, 112, 8, 8]),
-  });
-  const policy = out['/output/policy'].data;
-  const scores = moves.map((m) => {
-    const index = moveIndex(m, board);
-    if (index === undefined) throw new Error(`no place for ${m}`);
-    return policy[index];
-  });
-  const top = Math.max(...scores);
-  const weights = scores.map((s) => Math.exp(s - top));
-  const sum = weights.reduce((a, b) => a + b, 0);
-  say('info string policy ' +
-    moves.map((m, i) => `${m}:${(weights[i] / sum).toFixed(6)}`).join(' '));
-  const wdl = out['/output/wdl'].data;
-  say(`info string wdl ${wdl[0].toFixed(4)} ${wdl[1].toFixed(4)} ${wdl[2].toFixed(4)}`);
-  say(`bestmove ${moves[scores.indexOf(top)]}`);
+
+  // One pass of the network on the position itself: the first look.
+  let looked = null;
+  const firstLook = async () => {
+    const [look] = await evaluate([{ history, moves: moves.map(parseMove) }]);
+    looked = look;
+    sayFirstLook(moves, look.logits, look.wdl);
+    return look;
+  };
+
+  if (nodes <= 1) {
+    const look = await firstLook();
+    say(`bestmove ${moves[look.logits.indexOf(Math.max(...look.logits))]}`);
+    return;
+  }
+
+  searching = true;
+  let result;
+  try {
+    result = await self.LeelaSearch.search({
+      history,
+      rootMoves: moves,
+      options: { nodes, movetime: number('movetime'), batch: number('batch') || BATCH },
+      shouldStop: () => stopRequested,
+      evaluate: async (requests) => {
+        const results = await evaluate(requests);
+        if (!looked) {
+          looked = results[0];
+          sayFirstLook(requests[0].moves.map((m) => chess.uciOf(m[0], m[1], m[2])),
+            results[0].logits, results[0].wdl);
+        }
+        return results;
+      },
+      onUpdate: (snap, first) => {
+        if (!first) saySearch(snap);
+      },
+    });
+  } catch (error) {
+    // The two sets of rules disagreeing is the one thing a search can add to
+    // a first look; the first look still stands.
+    if (looked || !/rules disagree/.test(String(error && error.message))) throw error;
+  } finally {
+    searching = false;
+  }
+  // A position the search takes for over (a draw by the 50-move rule, say) never
+  // reached the network.
+  if (!looked) await firstLook();
+  if (!result || result.nodes === 0) {
+    say(`bestmove ${moves[looked.logits.indexOf(Math.max(...looked.logits))]}`);
+    return;
+  }
+  saySearch(result);
+  say(`info string cost ${spent.calls} ${spent.positions} ${spent.encode.toFixed(0)} ${spent.network.toFixed(0)}`);
+  say(`bestmove ${result.best || moves[0]}`);
 }
 
 async function command(line) {
@@ -376,7 +424,7 @@ async function command(line) {
       say('readyok');
       break;
     case 'ucinewgame':
-      history = [fromFen(START_FIELDS)];
+      history = [chess.fromFen(START_FIELDS)];
       standardStart = true;
       break;
     case 'position':
@@ -396,6 +444,12 @@ onmessage = (event) => {
   const line = String(event.data).trim();
   if (line === 'quit') {
     close();
+    return;
+  }
+  if (line === 'stop') {
+    // Not queued behind the search it is meant to end. With none running there
+    // is nothing to end, and a later search must not hear it.
+    if (searching) stopRequested = true;
     return;
   }
   queue = queue.then(() => command(line)).catch((error) => {

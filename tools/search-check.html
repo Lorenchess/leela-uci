@@ -1,0 +1,100 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Leela search check (private trial)</title>
+<pre id="out">idle</pre>
+<script>
+// Drives leela-worker.js like the app does. Query: ?wasm to hide WebGPU,
+// ?n=50,200 node counts, ?first=0..300 which puzzles, ?count=N how many,
+// ?regress=1 runs the first-look comparison with refs.json first.
+const q = new URLSearchParams(location.search);
+const out = (s) => { document.getElementById('out').textContent = s; };
+window.__log = [];
+window.__done = false;
+
+function open() {
+  const w = new Worker(q.has('wasm') ? 'wasm-only.js' : 'leela-worker.js');
+  const lines = [];
+  let waiter = null;
+  w.onmessage = (e) => {
+    const s = String(e.data);
+    lines.push(s);
+    if (waiter && waiter.test(s)) { const r = waiter.resolve; waiter = null; r(); }
+  };
+  w.onerror = (e) => { lines.push('worker error ' + e.message); if (waiter) { waiter.resolve(); waiter = null; } };
+  const until = (re) => new Promise((resolve) => { waiter = { test: (s) => re.test(s), resolve }; });
+  return { w, lines, until, send: (s) => w.postMessage(s) };
+}
+
+(async () => {
+  const e = open();
+  let p = e.until(/^uciok/); e.send('uci'); await p;
+  const t0 = performance.now();
+  p = e.until(/^(readyok|info string error)/); e.send('isready'); await p;
+  const report = { gpu: !q.has('wasm') && Boolean(navigator.gpu), ready_ms: Math.round(performance.now() - t0) };
+
+  async function ask(position, moves, extra) {
+    e.lines.length = 0;
+    e.send('position ' + position);
+    p = e.until(/^(bestmove|info string error)/);
+    const s = performance.now();
+    e.send('go ' + (extra || '') + ' searchmoves ' + moves.join(' '));
+    await p;
+    return { ms: performance.now() - s, lines: e.lines.slice() };
+  }
+  const last = (lines, head) => lines.filter((l) => l.startsWith(head)).pop();
+
+  if (q.has('regress')) {
+    const refs = await (await fetch('refs.json')).json();
+    let same = 0, worst = 0, bad = 0;
+    for (const r of refs) {
+      const a = await ask(r.position, r.moves);
+      const pol = last(a.lines, 'info string policy ');
+      const best = last(a.lines, 'bestmove ');
+      if (!pol || !best) { bad += 1; continue; }
+      const got = Object.fromEntries(pol.slice(19).split(' ').map((x) => x.split(':')).map(([m, v]) => [m, Number(v)]));
+      let top = 0, d = 0;
+      r.moves.forEach((m, i) => { d = Math.max(d, Math.abs((got[m] ?? -1) - r.shares[i])); if (r.shares[i] > r.shares[top]) top = i; });
+      worst = Math.max(worst, d);
+      if (best.slice(9) === r.moves[top]) same += 1;
+    }
+    report.first_look = { positions: refs.length, same_top: same, worst_share_diff: +worst.toFixed(5), failures: bad };
+    out(JSON.stringify(report, null, 1));
+  }
+
+  if (q.has('n')) {
+    const puzzles = await (await fetch('puzzles.json')).json();
+    const first = Number(q.get('first') || 0);
+    const count = Number(q.get('count') || puzzles.length);
+    const picked = puzzles.slice(first, first + count);
+    const counts = q.get('n').split(',').map(Number);
+    const rows = [];
+    for (const [i, pz] of picked.entries()) {
+      const row = { id: pz.id, band: pz.band };
+      for (const n of counts) {
+        const a = await ask('fen ' + pz.fen, pz.moves, n <= 1 ? '' : `nodes ${n}` + (q.get('batch') ? ` batch ${q.get('batch')}` : '') + (q.get('movetime') ? ` movetime ${q.get('movetime')}` : ''));
+        const best = last(a.lines, 'bestmove ').slice(9);
+        const wdl = last(a.lines, n <= 1 ? 'info string wdl ' : 'info string search ');
+        row[n] = { ok: pz.accept.includes(best), move: best, ms: Math.round(a.ms), info: wdl, cost: (last(a.lines, 'info string cost ') || '').slice(17) };
+      }
+      rows.push(row);
+      if (i % 10 === 0) out(`${i + 1}/${picked.length}`);
+    }
+    window.__rows = rows;
+    const summary = { puzzles: rows.length };
+    for (const n of counts) {
+      const ok = rows.filter((r) => r[n].ok).length;
+      const ms = rows.map((r) => r[n].ms).sort((a, b) => a - b);
+      summary[n] = { solved: ok, percent: +(100 * ok / rows.length).toFixed(1), ms_median: ms[Math.floor(ms.length / 2)], ms_max: ms[ms.length - 1] };
+    }
+    report.search = summary;
+  }
+  e.send('quit');
+  window.__report = report;
+  window.__done = true;
+  out(JSON.stringify(report, null, 1));
+})().catch((err) => {
+  window.__report = { error: String(err && err.stack || err).replace(/https?:\/\/\S+/g, 'URL') };
+  window.__done = true;
+  out(JSON.stringify(window.__report));
+});
+</script>

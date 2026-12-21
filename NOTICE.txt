@@ -39,11 +39,15 @@ The network
 The worker
 ----------
 
-  leela-worker.js
-      Original code. It builds the network's input (112 planes of the last
-      eight positions) and reads its output (1858 moves, win/draw/loss) from
-      the network's documented shape, with a UCI-style text interface. It
-      contains no code of lc0. The input layout and the move numbering were
+  leela-worker.js, leela-chess.js, leela-search.js
+      Original code. The worker builds the network's input (112 planes of the
+      last eight positions) and reads its output (1858 moves, win/draw/loss)
+      from the network's documented shape, with a UCI-style text interface.
+      leela-chess.js holds the rules of chess (checked against python-chess
+      on thousands of positions and perft counts). leela-search.js is a short
+      Monte Carlo tree search written from the published description of the
+      method, with the constants of Leela's published defaults. None of it
+      contains code of lc0. The input layout and the move numbering were
       checked against the output of lc0 v0.32.1 on 300 positions
       (tools/parity_with_lc0.py): the same first move in every one, and
       probabilities within 0.004 of lc0's.
